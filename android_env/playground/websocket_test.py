@@ -15,6 +15,7 @@
 
 """Tests for playground websocket."""
 
+import http.client
 import http.server
 import io
 import socket
@@ -257,7 +258,11 @@ class WebsocketTest(absltest.TestCase):
     mock_handler = mock.create_autospec(
         http.server.BaseHTTPRequestHandler, instance=True
     )
-    mock_handler.headers = {'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ=='}
+    mock_handler.headers = {
+        'Host': 'localhost:8080',
+        'Origin': 'http://localhost:8080',
+        'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+    }
     mock_handler.wfile = io.BytesIO()
     res = websocket._perform_handshake(mock_handler)
     self.assertTrue(res)
@@ -273,7 +278,10 @@ class WebsocketTest(absltest.TestCase):
     mock_handler = mock.create_autospec(
         http.server.BaseHTTPRequestHandler, instance=True
     )
-    mock_handler.headers = {}
+    mock_handler.headers = {
+        'Host': 'localhost:8080',
+        'Origin': 'http://localhost:8080',
+    }
     res = websocket._perform_handshake(mock_handler)
     self.assertFalse(res)
     mock_handler.send_error.assert_called_once_with(
@@ -284,7 +292,11 @@ class WebsocketTest(absltest.TestCase):
     mock_handler = mock.create_autospec(
         http.server.BaseHTTPRequestHandler, instance=True
     )
-    mock_handler.headers = {'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ=='}
+    mock_handler.headers = {
+        'Host': 'localhost:8080',
+        'Origin': 'http://localhost:8080',
+        'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+    }
     mock_wfile = mock.create_autospec(io.BufferedWriter, instance=True)
     mock_wfile.write.side_effect = OSError('write error')
     mock_handler.wfile = mock_wfile
@@ -292,6 +304,183 @@ class WebsocketTest(absltest.TestCase):
       res = websocket._perform_handshake(mock_handler)
       self.assertFalse(res)
       mock_warn.assert_called_once()
+
+  def test_handle_websocket_allows_same_origin(self):
+    valid_cases = (
+        ('localhost_http', 'localhost:8080', 'http://localhost:8080'),
+        ('localhost_https_proxy', 'localhost:8080', 'https://localhost:8080'),
+        ('ipv4_loopback', '127.0.0.1:8080', 'http://127.0.0.1:8080'),
+        ('ipv6_loopback', '[::1]:8080', 'http://[::1]:8080'),
+        ('default_http_port', 'localhost:80', 'http://localhost'),
+        ('default_http_port_omitted', 'localhost', 'http://localhost'),
+        ('default_https_port', 'example.com', 'https://example.com'),
+        (
+            'default_https_port_explicit',
+            'example.com:443',
+            'https://example.com',
+        ),
+        ('case_insensitive', 'localhost:8080', 'HTTP://LOCALHOST:8080'),
+        ('remapped_ssh_port', 'localhost:9000', 'http://localhost:9000'),
+    )
+    for name, host, origin in valid_cases:
+      with self.subTest(name=name):
+        headers = http.client.HTTPMessage()
+        headers['host'] = host
+        headers['origin'] = origin
+        headers['Sec-WebSocket-Key'] = 'dGhlIHNhbXBsZSBub25jZQ=='
+        mock_handler = mock.create_autospec(
+            http.server.BaseHTTPRequestHandler, instance=True
+        )
+        mock_handler.headers = headers
+        mock_handler.request = mock.create_autospec(
+            socket.socket, instance=True
+        )
+        mock_handler.wfile = io.BytesIO()
+        mock_handler.rfile = io.BytesIO()
+        state = state_lib.PlaygroundState()
+
+        websocket.handle_websocket(mock_handler, state)
+
+        self.assertTrue(
+            mock_handler.wfile.getvalue().startswith(
+                b'HTTP/1.1 101 Switching Protocols\r\n'
+            )
+        )
+        mock_handler.send_error.assert_not_called()
+
+  def test_handle_websocket_rejects_invalid_origin(self):
+    invalid_cases = (
+        ('missing_origin', 'localhost:8080', None),
+        ('empty_origin', 'localhost:8080', ''),
+        ('missing_host', None, 'http://localhost:8080'),
+        ('missing_host_none_origin', None, 'http://none'),
+        ('empty_host', '', 'http://localhost:8080'),
+        ('null_origin', 'localhost:8080', 'null'),
+        ('cross_origin', 'localhost:8080', 'https://evil.example'),
+        ('different_port', 'localhost:8080', 'http://localhost:9999'),
+        ('loopback_alias_mismatch', 'localhost:8080', 'http://127.0.0.1:8080'),
+        (
+            'subdomain_spoof',
+            'localhost:8080',
+            'http://localhost.evil.example:8080',
+        ),
+        (
+            'userinfo_spoof',
+            'localhost:8080',
+            'http://evil.example@localhost:8080',
+        ),
+        ('ws_scheme', 'localhost:8080', 'ws://localhost:8080'),
+        ('file_scheme', 'localhost:8080', 'file:///tmp/evil.html'),
+        ('trailing_slash', 'localhost:8080', 'http://localhost:8080/'),
+        ('origin_with_path', 'localhost:8080', 'http://localhost:8080/ws'),
+        ('origin_empty_query', 'localhost:8080', 'http://localhost:8080?'),
+        ('origin_empty_fragment', 'localhost:8080', 'http://localhost:8080#'),
+        ('origin_with_query', 'localhost:8080', 'http://localhost:8080?a=1'),
+        ('origin_with_fragment', 'localhost:8080', 'http://localhost:8080#x'),
+        ('backslash_in_netloc', 'localhost:8080', 'http://localhost:8080\\foo'),
+        ('backslash_in_host', 'local\\host:8080', 'http://local\\host:8080'),
+        ('empty_port_colon', 'localhost', 'http://localhost:'),
+        ('empty_hostname', ':8080', 'http://:8080'),
+        ('malformed_ipv6', '[::1]:8080', 'http://[::1'),
+        ('port_out_of_range', 'localhost:8080', 'http://localhost:99999'),
+        ('non_numeric_port', 'localhost:8080', 'http://localhost:abc'),
+        ('space_in_host', 'local host:8080', 'http://local host:8080'),
+        ('nul_control_char', 'local\x00host:8080', 'http://local\x00host:8080'),
+        ('trailing_tab', 'localhost:8080', 'http://localhost:8080\t'),
+        (
+            'crlf_control_char',
+            'localhost:8080',
+            'http://localhost:8080\r\nX-Test: 1',
+        ),
+        ('scheme_port_mismatch', 'localhost:80', 'https://localhost'),
+        ('host_with_path', 'localhost:8080/evil', 'http://localhost:8080'),
+        ('host_with_userinfo', 'user@localhost:8080', 'http://localhost:8080'),
+        ('host_with_scheme', 'http://localhost:8080', 'http://localhost:8080'),
+    )
+    for name, host, origin in invalid_cases:
+      with self.subTest(name=name):
+        headers = http.client.HTTPMessage()
+        if host is not None:
+          headers['Host'] = host
+        if origin is not None:
+          headers['Origin'] = origin
+        headers['Sec-WebSocket-Key'] = 'dGhlIHNhbXBsZSBub25jZQ=='
+        mock_handler = mock.create_autospec(
+            http.server.BaseHTTPRequestHandler, instance=True
+        )
+        mock_handler.headers = headers
+        mock_handler.wfile = io.BytesIO()
+        mock_handler.rfile = io.BytesIO()
+        state = state_lib.PlaygroundState()
+        existing_sock = mock.create_autospec(socket.socket, instance=True)
+        state.set_active_ws(existing_sock)
+
+        websocket.handle_websocket(mock_handler, state)
+
+        mock_handler.send_error.assert_called_once_with(403, 'Forbidden Origin')
+        self.assertEqual(mock_handler.wfile.getvalue(), b'')
+        self.assertIs(state.get_active_ws(), existing_sock)
+        existing_sock.shutdown.assert_not_called()
+        existing_sock.close.assert_not_called()
+
+  def test_handle_websocket_rejects_duplicate_origin_or_host_headers(self):
+    cases = (
+        (
+            'duplicate_origin',
+            [('Host', 'localhost:8080')],
+            [
+                ('Origin', 'http://localhost:8080'),
+                ('Origin', 'https://evil.example'),
+            ],
+        ),
+        (
+            'duplicate_host',
+            [('Host', 'localhost:8080'), ('Host', 'evil.example:8080')],
+            [('Origin', 'http://localhost:8080')],
+        ),
+    )
+    for name, host_headers, origin_headers in cases:
+      with self.subTest(name=name):
+        headers = http.client.HTTPMessage()
+        for k, v in host_headers + origin_headers:
+          headers.add_header(k, v)
+        headers['Sec-WebSocket-Key'] = 'dGhlIHNhbXBsZSBub25jZQ=='
+        mock_handler = mock.create_autospec(
+            http.server.BaseHTTPRequestHandler, instance=True
+        )
+        mock_handler.headers = headers
+        mock_handler.wfile = io.BytesIO()
+        state = state_lib.PlaygroundState()
+
+        websocket.handle_websocket(mock_handler, state)
+
+        mock_handler.send_error.assert_called_once_with(403, 'Forbidden Origin')
+        self.assertEqual(mock_handler.wfile.getvalue(), b'')
+        self.assertIsNone(state.get_active_ws())
+
+  def test_handle_websocket_cross_origin_cannot_enqueue_adb_command(self):
+    payload = b'adb, shell id'
+    mask = b'1234'
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    frame = bytes([0x81, 0x80 | len(payload)]) + mask + masked
+
+    headers = http.client.HTTPMessage()
+    headers['Host'] = 'localhost:8080'
+    headers['Origin'] = 'https://evil.example'
+    headers['Sec-WebSocket-Key'] = 'dGhlIHNhbXBsZSBub25jZQ=='
+    mock_handler = mock.create_autospec(
+        http.server.BaseHTTPRequestHandler, instance=True
+    )
+    mock_handler.headers = headers
+    mock_handler.wfile = io.BytesIO()
+    mock_handler.rfile = io.BytesIO(frame)
+    state = state_lib.PlaygroundState()
+
+    websocket.handle_websocket(mock_handler, state)
+
+    mock_handler.send_error.assert_called_once_with(403, 'Forbidden Origin')
+    self.assertTrue(state.adb_queue.empty())
+    self.assertEqual(mock_handler.wfile.getvalue(), b'')
 
   def test_handle_message_ack(self):
     state = state_lib.PlaygroundState()

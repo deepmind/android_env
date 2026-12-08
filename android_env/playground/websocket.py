@@ -16,12 +16,15 @@
 """WebSocket handler for AndroidEnv Playground."""
 
 import base64
+from collections import abc
+import email.message
 import hashlib
 import http.server
 import json
 import socket
 import time
 from typing import Any
+import urllib.parse
 
 from absl import logging
 from android_env.playground import actions as actions_lib
@@ -145,6 +148,61 @@ def _recvall(rfile, n: int) -> bytes | None:
     return None
 
 
+def _get_single_header(
+    headers: abc.Mapping[str, str] | email.message.Message, name: str
+) -> str | None:
+  """Returns a single header value, or None if missing or duplicated."""
+  if isinstance(headers, email.message.Message):
+    values = headers.get_all(name)
+    if not values or len(values) != 1:
+      return None
+    return values[0]
+  return headers.get(name)
+
+
+def _parse_origin_url(url: str) -> tuple[str, str, int] | None:
+  """Parses a strict http(s)://host[:port] URL into (scheme, host, port)."""
+  # Reject whitespace and control chars; urlsplit silently strips \t, \r, \n.
+  if not url.isprintable() or any(c.isspace() for c in url):
+    return None
+  try:
+    parsed = urllib.parse.urlsplit(url)
+    port = parsed.port
+  except ValueError:
+    return None
+  if parsed.scheme not in ('http', 'https'):
+    return None
+  if (
+      not parsed.hostname
+      or '@' in parsed.netloc
+      or '\\' in parsed.netloc
+      or parsed.netloc.endswith(':')
+      or f'{parsed.scheme}://{parsed.netloc}'.lower() != url.lower()
+  ):
+    return None
+  resolved_port = (
+      port if port is not None else (443 if parsed.scheme == 'https' else 80)
+  )
+  return parsed.scheme, parsed.hostname, resolved_port
+
+
+def _is_same_origin(handler: http.server.BaseHTTPRequestHandler) -> bool:
+  """Returns whether the request Origin header strictly matches Host."""
+  origin = _get_single_header(handler.headers, 'Origin')
+  host = _get_single_header(handler.headers, 'Host')
+  if not origin or not host:
+    return False
+  parsed_origin = _parse_origin_url(origin)
+  if parsed_origin is None:
+    return False
+  origin_scheme, origin_host, origin_port = parsed_origin
+  parsed_host = _parse_origin_url(f'{origin_scheme}://{host}')
+  if parsed_host is None:
+    return False
+  _, host_name, host_port = parsed_host
+  return (origin_host, origin_port) == (host_name, host_port)
+
+
 def _perform_handshake(handler: http.server.BaseHTTPRequestHandler) -> bool:
   """Performs the WebSocket handshake.
 
@@ -154,6 +212,15 @@ def _perform_handshake(handler: http.server.BaseHTTPRequestHandler) -> bool:
   Returns:
     True if handshake succeeded, False otherwise.
   """
+  if not _is_same_origin(handler):
+    logging.warning(
+        'Rejected WebSocket handshake with invalid Origin: %r (Host: %r)',
+        handler.headers.get('Origin'),
+        handler.headers.get('Host'),
+    )
+    handler.send_error(403, 'Forbidden Origin')
+    return False
+
   key = handler.headers.get('Sec-WebSocket-Key')
   if not key:
     handler.send_error(400, 'Missing Sec-WebSocket-Key')
