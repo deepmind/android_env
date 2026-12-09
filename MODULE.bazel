@@ -104,13 +104,34 @@ maven.install(
         "com.google.errorprone:error_prone_annotations:2.36.0",
         "org.java-websocket:Java-WebSocket:1.5.7",
     ],
+    fail_if_repin_required = True,
+    lock_file = "//:maven_install.json",
     repositories = [
         "https://maven.google.com",
+        "https://maven-central.storage-download.googleapis.com/maven2",
         "https://repo1.maven.org/maven2",
     ],
     use_starlark_android_rules = True,
 )
 use_repo(maven, "maven")
+
+# Prefer Google's Maven Central mirror for rules_android 0.6.6's unpinned Maven
+# groups so ephemeral CI runners avoid repo1.maven.org rate limits.
+[
+    maven.install(
+        name = name,
+        repositories = [
+            "https://maven.google.com",
+            "https://maven-central.storage-download.googleapis.com/maven2",
+            "https://repo1.maven.org/maven2",
+        ],
+    )
+    for name in [
+        "android_ide_common_30_1_3",
+        "bazel_worker_maven",
+        "rules_android_maven",
+    ]
+]
 
 remote_android_extensions = use_extension(
     "@rules_android//bzlmod_extensions:android_extensions.bzl",
